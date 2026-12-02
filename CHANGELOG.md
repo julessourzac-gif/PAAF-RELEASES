@@ -1,5 +1,16 @@
 # Historique des versions
 
+## 1.5.1
+- Vérification de chaque import AAF : pour chaque piste audio, PAAF contrôle que le contenu
+  de l'AAF est arrivé en entier et au bon TC (du premier au dernier clip) sur la piste où il a
+  fini. Piste vide, tronquée ou décalée : l'import est signalé en échec (✗), avec la piste et
+  les TC attendus.
+- Pistes communes : chaque fusion est vérifiée avant de retirer la piste créée. Si le collage
+  n'a pas tout déposé, le contenu reste (ou est remis) sur la piste créée, qui est gardée.
+  Message plus clair quand une piste ne peut pas rejoindre une piste commune d'un autre format
+  (mono / stéréo).
+
+
 ## 1.5
 - Application autonome : Python (avec l'interface Tkinter), les bibliothèques et ffmpeg / ffprobe
   sont inclus dans l'app, pour Apple Silicon et Intel. Plus d'installation au premier lancement,

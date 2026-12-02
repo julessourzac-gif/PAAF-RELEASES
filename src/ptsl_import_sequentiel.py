@@ -73,15 +73,27 @@ class CId_SpotClipsByID(Operation):
     pass
 
 
-class CId_DeleteTracks(Operation):
-    # py-ptsl envoie aussi les champs vides : Pro Tools refuse track_ids ET track_names.
+class _SparseOperation(Operation):
+    """py-ptsl envoie aussi les champs vides : Pro Tools refuse par exemple track_ids ET
+    track_names, ou track_id ET track_name. On retire les champs de premier niveau vides."""
     def json_messup(self, in_json):
         import json
         data = json.loads(in_json)
-        for key in ("track_ids", "track_names"):
-            if not data.get(key):
-                data.pop(key, None)
+        for key in [k for k, v in data.items() if v in ("", [], None)]:
+            data.pop(key)
         return json.dumps(data)
+
+
+class CId_DeleteTracks(_SparseOperation):
+    pass
+
+
+class CId_SelectAllClipsOnTrack(_SparseOperation):
+    pass
+
+
+class CId_GetEditSelection(Operation):
+    pass
 
 
 class CId_SetEditModeOptions(Operation):
@@ -350,6 +362,128 @@ def _aaf_layout(engine, path: Path, tc: str):
              "explicit": False, "end": end} for tr in info.get("tracks", [])]
 
 
+# ------------------------------------------------------------------ AAF : vérification
+
+class ClipCheck:
+    """Contrôle du contenu des pistes avec les commandes publiques de PTSL. La liste des clips
+    d'une piste (GetPlaylistElements) est une API privée d'Avid, refusée dans une session normale
+    (« Private API has not been enabled ») : on mesure donc l'étendue des clips d'une piste,
+    du début du premier à la fin du dernier (SelectAllClipsOnTrack puis GetEditSelection),
+    en images de TC. Vérifié dans Pro Tools 2026.4 : étendue exacte à l'image près."""
+
+    TOLERANCE = 1  # image
+
+    def __init__(self, engine):
+        self.engine = engine
+        rate = engine.session_timecode_rate()
+        self.base, self.real_fps, _ = RATES.get(rate, (25, 25.0, False))
+        self.tc = TC(self.base)
+        self.available = True
+
+    def frames(self, tc: str) -> int:
+        parts = re.split(r"[:;.,]", str(tc).strip())[:4]
+        return self.tc.to_frames(":".join(parts))
+
+    def has_clips(self, track_name):
+        try:
+            t = next((t for t in self.engine.track_list() if t.name == track_name), None)
+        except Exception:
+            return None
+        return None if t is None else bool(t.track_attributes.contains_clips)
+
+    def extent(self, track_name):
+        """(début du premier clip, fin du dernier) en images de TC ; () si la piste est vide ;
+        None si illisible."""
+        if not self.available:
+            return None
+        if self.has_clips(track_name) is False:
+            return ()
+        try:
+            self.engine.client.run(CId_SelectAllClipsOnTrack(track_name=track_name))
+            op = CId_GetEditSelection(location_type=pt.TLType_TimeCode)
+            self.engine.client.run(op)
+            a, b = self.frames(op.response.in_time), self.frames(op.response.out_time)
+        except Exception as e:
+            if "unknown" in str(e).lower() or "not supported" in str(e).lower():
+                self.available = False
+            print(f"! contenu de « {track_name} » illisible ({e})")
+            return None
+        return () if b <= a else (a, b)
+
+    def close(self, x, y):
+        return abs(x - y) <= self.TOLERANCE
+
+    def fmt(self, ext):
+        return "vide" if not ext else f"{self.tc.to_tc(ext[0])} → {self.tc.to_tc(ext[1])}"
+
+
+def aaf_expected_spans(path: Path, real_fps: float):
+    """Pour chaque piste de l'AAF (ordre d'aaf_inspect, le même que la répartition) :
+    (début du premier clip, fin du dernier) en images depuis le début de la composition, ou
+    None pour une piste sans clip. None si l'AAF n'est pas lisible."""
+    try:
+        import aaf_inspect
+        if not aaf_inspect.available() or path.suffix.lower() != ".aaf":
+            return None
+        info = aaf_inspect.inspect(path)
+    except Exception:
+        return None
+    out = []
+    for tr in info.get("tracks", []):
+        rate = float(tr.get("rate") or info.get("edit_rate") or real_fps)
+        clips = [c for c in tr["clips"] if c.get("length", 0) > 0]
+        if not clips:
+            out.append(None)
+            continue
+        out.append((round(min(c["pos"] for c in clips) / rate * real_fps),
+                    round(max(c["pos"] + c["length"] for c in clips) / rate * real_fps)))
+    return out
+
+
+def verify_aaf_import(check, layout, dest, pre_names):
+    """Bilan de l'import : chaque piste audio de l'AAF doit se retrouver, de son premier à son
+    dernier clip, sur la piste où elle a fini. Piste créée par cet import (contenu de l'AAF
+    seul) : étendue identique ; piste commune déjà présente : étendue qui la couvre.
+    Lève RuntimeError en cas d'écart."""
+    shared = {}
+    for i, name in dest.items():
+        shared[name] = shared.get(name, 0) + 1
+    problems, n_ok = [], 0
+    for i, tr in enumerate(layout):
+        if tr["kind"] != "Sound" or not tr["on"] or not tr.get("span"):
+            continue
+        a, b = tr["tc0"] + tr["span"][0], tr["tc0"] + tr["span"][1]
+        track = dest.get(i)
+        if track is None:
+            problems.append(f"« {tr['name']} » : aucune piste dans la session")
+            continue
+        ext = check.extent(track)
+        if ext is None:
+            continue
+        want = f"{check.tc.to_tc(a)} → {check.tc.to_tc(b)}"
+        if not ext:
+            problems.append(f"« {tr['name']} » → « {track} » : piste vide (attendu {want})")
+        elif track in pre_names or shared[track] > 1:
+            if ext[0] > a + check.TOLERANCE or ext[1] < b - check.TOLERANCE:
+                problems.append(f"« {tr['name']} » → « {track} » : contenu incomplet "
+                                f"(piste {check.fmt(ext)}, attendu au moins {want})")
+            else:
+                n_ok += 1
+        elif not (check.close(ext[0], a) and check.close(ext[1], b)):
+            problems.append(f"« {tr['name']} » → « {track} » : contenu incomplet ou décalé "
+                            f"(piste {check.fmt(ext)}, attendu {want})")
+        else:
+            n_ok += 1
+    if not check.available:
+        print("! vérification du contenu impossible : Pro Tools ne répond pas aux commandes de sélection")
+    for p in problems:
+        print(f"✗ {p}")
+    if problems:
+        raise RuntimeError(f"import incomplet : {len(problems)} piste(s) en écart avec l'AAF")
+    if n_ok:
+        print(f"  ✓ vérifié : {n_ok} piste(s) audio complètes, à leur place")
+
+
 def import_aaf(engine, path: Path, tc: str, args, layout=None, apply_layout=False):
     """Import Session Data d'un AAF/OMF en nouvelles pistes, avec clips et médias (sans
     clips_and_media, Pro Tools crée des pistes vides), gain de clip et automation de volume,
@@ -389,8 +523,22 @@ def import_aaf(engine, path: Path, tc: str, args, layout=None, apply_layout=Fals
         import_type=pt.Session,
         session_data=session_data,
     )
-    if layout is None and match:
+    if layout is None:
         layout = _aaf_layout(engine, path, tc)
+    check = None
+    if layout:
+        # clips attendus de chaque piste (vérification des fusions et bilan final)
+        try:
+            check = ClipCheck(engine)
+            expected = aaf_expected_spans(path, check.real_fps)
+            tc0 = check.frames(tc)
+        except Exception as e:
+            print(f"! vérification indisponible ({e})")
+            check, expected = None, None
+        if expected is not None and len(expected) == len(layout):
+            layout = [dict(tr, span=expected[i], tc0=tc0) for i, tr in enumerate(layout)]
+        else:
+            check = None
     # Liste des pistes avant l'import : sans elle, on ne saurait pas lesquelles sont nouvelles
     # (et les fusions / suppressions viseraient des pistes de la session).
     try:
@@ -410,9 +558,13 @@ def import_aaf(engine, path: Path, tc: str, args, layout=None, apply_layout=Fals
     created = [t for t in after if t.id not in before_ids]
     _report_created(created, layout)
     if layout and (apply_layout or match):
-        apply_aaf_layout(engine, created, before, layout, tc, match=match)
-    elif match:
-        print("! pistes communes : AAF non lisible (OMF ?), pistes importées en nouvelles pistes")
+        dest = apply_aaf_layout(engine, created, before, layout, tc, match=match, check=check)
+    else:
+        if match:
+            print("! pistes communes : AAF non lisible (OMF ?), pistes importées en nouvelles pistes")
+        dest = {i: t.name for i, t in map_aaf_tracks(created, layout or []).items()}
+    if check is not None:
+        verify_aaf_import(check, layout, dest, {t.name for t in before})
 
 
 # ------------------------------------------------------------------ AAF : pistes après import
@@ -499,22 +651,26 @@ class _EditContext:
         return False
 
 
-def apply_aaf_layout(engine, created, before, layout, tc, match=False):
+def apply_aaf_layout(engine, created, before, layout, tc, match=False, check=None):
     """Après l'import d'un AAF en nouvelles pistes : chaque piste de l'AAF rejoint sa piste
     commune (« lane », par défaut son nom). Si une piste de ce nom existait déjà (import d'un
     AAF précédent ou session), le contenu y est coupé / collé au même TC et la piste créée est
     retirée ; sinon la piste créée prend ce nom. Les pistes décochées sont retirées.
     layout : [{"name", "kind", "on", "lane", "explicit", "end"}]
     explicit : la piste a été déplacée vers une autre piste commune par l'utilisateur. Sans
-    l'option « pistes communes » (match), seules ces pistes-là sont fusionnées."""
+    l'option « pistes communes » (match), seules ces pistes-là sont fusionnées.
+    check (ClipCheck) : chaque fusion est vérifiée avant de retirer la piste créée.
+    Renvoie {indice de la piste de l'AAF : nom de la piste où son contenu a fini}."""
     mapping = map_aaf_tracks(created, layout)
     pre = {t.name: t for t in before}
     owner, merges, renames, to_delete = {}, [], [], []
+    dest = {}
     for i, tr in enumerate(layout):
         src = mapping.get(i)
         if src is None:
             print(f"! piste « {tr['name']} » introuvable après l'import : laissée telle quelle")
             continue
+        dest[i] = src.name
         if not tr["on"]:
             to_delete.append(src)
             continue
@@ -523,32 +679,43 @@ def apply_aaf_layout(engine, created, before, layout, tc, match=False):
         if tr["kind"] == "Picture" and not tr.get("explicit"):
             lane = src.name  # piste vidéo : Pro Tools la nomme lui-même (V1…), on la laisse
         if common and lane in pre and pre[lane].type == src.type and pre[lane].id != src.id:
-            merges.append((tr, src, pre[lane]))
+            merges.append((i, tr, src, pre[lane]))
         elif lane in owner:
-            merges.append((tr, src, owner[lane]))
+            merges.append((i, tr, src, owner[lane]))
         else:
             owner[lane] = src
             if (tr.get("explicit") or common and tr["kind"] == "Sound") and src.name != lane and lane not in pre:
-                renames.append((src, lane))
+                renames.append((i, src, lane))
     if merges:
         with _EditContext(engine):
-            for tr, src, dst in merges:
-                if _merge_one(engine, tr, src, dst, tc):
+            for i, tr, src, dst in merges:
+                if _merge_one(engine, tr, src, dst, tc, check):
                     to_delete.append(src)
+                    dest[i] = dst.name
     _delete_tracks(engine, to_delete)
-    for src, lane in renames:
+    for i, src, lane in renames:
         try:
             engine.rename_target_track(src.name, lane)
             print(f"  ⇢ « {src.name} » renommée « {lane} »")
+            for k, v in dest.items():
+                if v == src.name:
+                    dest[k] = lane
         except Exception as e:
             print(f"! « {src.name} » non renommée en « {lane} » ({e})")
+    return dest
 
 
-def _merge_one(engine, tr, src, dst, tc):
-    """Coupe le contenu de `src` (durée de l'AAF) et le colle au même TC sur `dst`."""
+def _merge_one(engine, tr, src, dst, tc, check=None):
+    """Coupe le contenu de `src` (durée de l'AAF) et le colle au même TC sur `dst`. Avec
+    `check`, vérifie ensuite que `src` est vide et que `dst` a l'étendue attendue (la sienne
+    élargie à celle de l'AAF) ; sinon le contenu est remis sur `src`, qui est gardée (False)."""
     if dst.format != src.format:
-        print(f"! « {tr['name']} » → « {dst.name} » : formats différents (mono / stéréo), non fusionnée")
+        fmt = {pt.TF_Mono: "mono", pt.TF_Stereo: "stéréo"}
+        print(f"! « {tr['name']} » ({fmt.get(src.format, 'multicanal')}) ne rejoint pas « {dst.name} » "
+              f"({fmt.get(dst.format, 'multicanal')}) : formats différents, gardée sur « {src.name} »")
         return False
+    span = tr.get("span") if check is not None else None
+    dst_before = check.extent(dst.name) if span else None
     try:
         _select_range(engine, src.name, tc, tr["end"])
         engine.cut()
@@ -566,6 +733,28 @@ def _merge_one(engine, tr, src, dst, tc):
         except Exception as e2:
             print(f"✗ « {tr['name']} » : contenu coupé non recollé ({e2}) — Édition > Annuler dans Pro Tools")
         return False
+    if span and dst_before is not None:
+        a, b = tr["tc0"] + span[0], tr["tc0"] + span[1]
+        want = (min(a, dst_before[0]), max(b, dst_before[1])) if dst_before else (a, b)
+        left = check.has_clips(src.name)
+        after = check.extent(dst.name)
+        ok_dst = after is None or (after and check.close(after[0], want[0]) and check.close(after[1], want[1]))
+        if left or not ok_dst:
+            why = []
+            if left:
+                why.append(f"contenu resté sur « {src.name} »")
+            if not ok_dst:
+                why.append(f"« {dst.name} » {check.fmt(after)} au lieu de {check.fmt(want)}")
+            print(f"! « {tr['name']} » → « {dst.name} » : fusion non vérifiée ({' ; '.join(why)}) : "
+                  f"contenu gardé sur « {src.name} »")
+            if not left:  # tout a été coupé : on le remet (le presse-papiers le contient encore)
+                try:
+                    _select_range(engine, src.name, tc, tc)
+                    engine.paste()
+                except Exception as e2:
+                    print(f"✗ « {tr['name']} » : contenu non recollé sur « {src.name} » ({e2})"
+                          " — Édition > Annuler dans Pro Tools")
+            return False
     print(f"  ⇢ « {tr['name']} » → piste « {dst.name} »")
     return True
 

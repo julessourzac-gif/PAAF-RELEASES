@@ -32,6 +32,14 @@ Python `py-ptsl`).
     communes ») est fait par `apply_aaf_layout` après l'import (coupé / collé au même TC dans la
     piste de même nom et de même format, sinon renommage). Un import AAF qui ne crée aucune
     piste audio lève une erreur (✗ au journal).
+  - Vérification de chaque import AAF (`ClipCheck`, `verify_aaf_import`) : étendue des clips de
+    chaque piste (début du premier, fin du dernier) lue par `SelectAllClipsOnTrack` +
+    `GetEditSelection` (exacte à l'image, vérifié dans Pro Tools 2026.4), comparée à celle de
+    l'AAF (`aaf_expected_spans`). Piste créée : identique ; piste commune : la couvre. Écart → ✗.
+    Chaque fusion est vérifiée avant de retirer la piste créée (piste d'origine vide, piste
+    commune élargie comme prévu), sinon le contenu y est recollé et elle est gardée.
+    La liste des clips d'une piste (`GetPlaylistElements`) est une API privée : refusée
+    (« Private API has not been enabled in this session »).
 - `src/ptsl_import_gui.py` : interface Tkinter (maquettes 1a, style MixCheck), glisser-déposer
   via `tkinterdnd2`, `::tk::mac::OpenDocument` pour les dépôts sur l'icône. Accepte des chemins
   en arguments. Vues selon l'état (`_view` : empty / ready / import / result) ; un changement de

@@ -6,6 +6,12 @@ Importe à la suite plusieurs AAF / OMF et vidéos dans la session Pro Tools ouv
 son point d'entrée timecode, via le **PTSL** (Pro Tools Scripting Library, l'API officielle
 d'Avid). Aucune automatisation de l'interface de Pro Tools.
 
+![Fenêtre principale de PAAF : plan d'import, timeline et liste des fichiers](docs/captures/principal-sombre.png)
+
+| Thème clair | Inspecteur d'un AAF |
+| :---: | :---: |
+| ![PAAF en thème clair](docs/captures/principal-clair.png) | ![Inspecteur : pistes et médias d'un AAF](docs/captures/inspecteur.png) |
+
 ## Fonctions
 
 - Glisser-déposer de fichiers ou de dossiers depuis le Finder
